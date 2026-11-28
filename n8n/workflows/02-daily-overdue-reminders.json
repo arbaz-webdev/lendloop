@@ -1,0 +1,260 @@
+{
+  "id": "lendloopOverdue1",
+  "name": "LendLoop – Daily overdue reminders",
+  "nodes": [
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0001",
+      "name": "Every day at 09:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0002",
+      "name": "Run now (testing)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0003",
+      "name": "Sign fetch request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Workflow 2 · \"Sign fetch request\"\n// n8n -> Convex calls are signed with CONVEX_HMAC_SECRET (a different secret from\n// the Convex -> n8n direction).\nconst crypto = require('crypto');\n\nconst secret = $env.CONVEX_HMAC_SECRET;\nif (!secret) throw new Error('CONVEX_HMAC_SECRET is not set in the n8n environment');\nif (!$env.CONVEX_SITE_URL) throw new Error('CONVEX_SITE_URL is not set in the n8n environment');\n\nconst rawBody = JSON.stringify({ requestedAt: new Date().toISOString() });\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature =\n  'sha256=' + crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');\n\nreturn [{ json: { rawBody, timestamp, signature } }];\n"
+      }
+    },
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0004",
+      "name": "Fetch overdue loans (Convex)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/n8n/overdue-loans",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0005",
+      "name": "Verify response & split loans",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Workflow 2 · \"Verify response & split loans\"\n// Convex signs its response with N8N_HMAC_SECRET. If the signature doesn't check\n// out we stop (throwing triggers the error workflow) instead of emailing anyone.\nconst crypto = require('crypto');\n\nconst secret = $env.N8N_HMAC_SECRET;\nif (!secret) throw new Error('N8N_HMAC_SECRET is not set in the n8n environment');\n\nconst res = $input.first().json;\nif (res.statusCode !== 200) throw new Error(`Convex responded HTTP ${res.statusCode}`);\n\nconst headers = res.headers || {};\nconst timestamp = String(headers['x-lendloop-timestamp'] || '');\nconst signature = String(headers['x-lendloop-signature'] || '');\nconst rawBody = typeof res.body === 'string' ? res.body : JSON.stringify(res.body);\n\nconst now = Math.floor(Date.now() / 1000);\nconst expected =\n  'sha256=' + crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');\nconst valid =\n  /^\\d{1,12}$/.test(timestamp) &&\n  Math.abs(now - Number(timestamp)) <= 300 &&\n  signature.length === expected.length &&\n  crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));\nif (!valid) throw new Error('Response from Convex failed HMAC verification');\n\nconst data = JSON.parse(rawBody);\nconsole.log(`[LendLoop] ${data.count} overdue loan(s) as of ${data.asOf}`);\nreturn data.loans.map((loan) => ({ json: loan }));\n"
+      }
+    },
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0006",
+      "name": "Send reminder (mock email)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Workflow 2 · \"Send reminder (mock email)\"  — runs once per overdue loan.\n// MOCK: logs the reminder. Swap for a Send Email / Gmail node (credentials in n8n's\n// credential store) and keep the try/catch semantics via the node's error output.\n// A failed send is still written back to Convex as status \"failed\", so it's visible.\nconst loan = $json;\nlet status = 'sent';\nlet error = null;\n\ntry {\n  if (!loan.borrower || !loan.borrower.email) throw new Error('No borrower email');\n  const days = loan.daysOverdue === 1 ? '1 day' : `${loan.daysOverdue} days`;\n  const text =\n    `Hi ${loan.borrower.firstName}, a friendly reminder that the ${loan.toolName} ` +\n    `was due back on ${loan.endDate} (${days} ago). Please arrange to return it to the lender.`;\n  const masked = loan.borrower.email.replace(/^(.).*(@.*)$/, '$1***$2');\n  console.log(`[LendLoop mock reminder] to=${masked}\\n${text}`);\n} catch (e) {\n  status = 'failed';\n  error = e.message;\n}\n\nreturn {\n  json: {\n    loanId: loan.loanId,\n    idempotencyKey: loan.idempotencyKey,\n    status,\n    channel: 'email-mock',\n    error,\n  },\n};\n"
+      }
+    },
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0007",
+      "name": "Sign write-back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Workflow 2 · \"Sign write-back\" — runs once per reminder.\n// The idempotencyKey (overdue:<loanId>:<YYYY-MM-DD>) comes from Convex, so retries of\n// this call — or a second run of the workflow on the same day — never double-log.\nconst crypto = require('crypto');\n\nconst secret = $env.CONVEX_HMAC_SECRET;\nif (!secret) throw new Error('CONVEX_HMAC_SECRET is not set in the n8n environment');\n\nconst rawBody = JSON.stringify({\n  idempotencyKey: $json.idempotencyKey,\n  loanId: $json.loanId,\n  status: $json.status,\n  channel: $json.channel,\n});\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature =\n  'sha256=' + crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');\n\nreturn { json: { rawBody, timestamp, signature } };\n"
+      }
+    },
+    {
+      "id": "7a1d3e8f-2b02-4c9f-8c62-1e8d2a7b0008",
+      "name": "Write reminder status (Convex)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/n8n/reminder-status",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Every day at 09:00": {
+      "main": [
+        [
+          {
+            "node": "Sign fetch request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (testing)": {
+      "main": [
+        [
+          {
+            "node": "Sign fetch request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign fetch request": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue loans (Convex)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue loans (Convex)": {
+      "main": [
+        [
+          {
+            "node": "Verify response & split loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify response & split loans": {
+      "main": [
+        [
+          {
+            "node": "Send reminder (mock email)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send reminder (mock email)": {
+      "main": [
+        [
+          {
+            "node": "Sign write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign write-back": {
+      "main": [
+        [
+          {
+            "node": "Write reminder status (Convex)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": "lendloopErrorWf1"
+  },
+  "active": false,
+  "pinData": {},
+  "tags": []
+}

@@ -1,0 +1,49 @@
+# Self-hosted n8n for LendLoop.
+#
+#   1. npm run setup:secrets              # creates n8n/.env with matching secrets
+#   2. docker compose run --rm n8n-import # one-off: imports n8n/workflows/*.json
+#   3. docker compose up -d n8n           # UI at http://localhost:5678
+#
+# Secrets come only from n8n/.env (git-ignored) — nothing secret lives in this
+# file or in the exported workflow JSON.
+
+x-n8n: &n8n
+  image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:-2.49.8}
+  env_file: ./n8n/.env
+  environment:
+    # The LendLoop Code nodes read secrets/URLs via $env and verify HMACs with Node's crypto.
+    N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+    NODE_FUNCTION_ALLOW_BUILTIN: crypto
+    N8N_DEFAULT_BINARY_DATA_MODE: default
+    N8N_RUNNERS_ENABLED: "true"
+    N8N_DIAGNOSTICS_ENABLED: "false"
+    N8N_PERSONALIZATION_ENABLED: "false"
+    # Local HTTP only. Behind HTTPS in production, remove this line.
+    N8N_SECURE_COOKIE: "false"
+    WEBHOOK_URL: ${N8N_PUBLIC_URL:-http://localhost:5678/}
+    TZ: ${GENERIC_TIMEZONE:-UTC}
+  volumes:
+    - n8n_data:/home/node/.n8n
+
+services:
+  n8n:
+    <<: *n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    extra_hosts:
+      # lets n8n reach a Convex *local* backend on the host (http://host.docker.internal:3211)
+      - "host.docker.internal:host-gateway"
+
+  # One-off importer: `docker compose run --rm n8n-import`
+  n8n-import:
+    <<: *n8n
+    profiles: ["tools"]
+    entrypoint: ["n8n"]
+    command: ["import:workflow", "--separate", "--input=/workflows"]
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+
+volumes:
+  n8n_data:

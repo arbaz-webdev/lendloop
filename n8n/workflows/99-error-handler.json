@@ -1,0 +1,101 @@
+{
+  "id": "lendloopErrorWf1",
+  "name": "LendLoop – Error handler",
+  "nodes": [
+    {
+      "id": "8b2e4f90-3c03-4da0-9d73-2f9e3b8c0001",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "8b2e4f90-3c03-4da0-9d73-2f9e3b8c0002",
+      "name": "Format & sign error report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Error workflow · \"Format & sign error report\"\n// Runs whenever a LendLoop workflow fails (after its own node retries are used up).\n// Logs loudly and prepares a signed report for Convex, so the failure shows up in\n// the app's Admin → Integration health panel instead of disappearing.\nconst crypto = require('crypto');\n\nconst execution = $json.execution || {};\nconst workflow = $json.workflow || {};\nconst trigger = $json.trigger || {};\nconst err = execution.error || trigger.error || {};\n\nconst report = {\n  workflow: String(workflow.name || 'unknown workflow').slice(0, 120),\n  node: String((err.node && err.node.name) || execution.lastNodeExecuted || '').slice(0, 120) || undefined,\n  message: String(err.message || 'Unknown error').slice(0, 1000),\n  executionId: execution.id ? String(execution.id) : undefined,\n};\n\nconsole.error(`[LendLoop workflow failure] ${report.workflow} / ${report.node}: ${report.message}`);\n\nconst secret = $env.CONVEX_HMAC_SECRET;\nif (!secret) throw new Error('CONVEX_HMAC_SECRET is not set — cannot report the failure to Convex');\n\nconst rawBody = JSON.stringify(report);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature =\n  'sha256=' + crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');\n\nreturn [{ json: { ...report, rawBody, timestamp, signature } }];\n"
+      }
+    },
+    {
+      "id": "8b2e4f90-3c03-4da0-9d73-2f9e3b8c0003",
+      "name": "Report to LendLoop admin panel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/n8n/workflow-error",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Format & sign error report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format & sign error report": {
+      "main": [
+        [
+          {
+            "node": "Report to LendLoop admin panel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "active": false,
+  "pinData": {},
+  "tags": []
+}
